@@ -1730,6 +1730,7 @@ are US and Canadian numbers. Reads need the `calls:read` scope; `create`,
 call = client.calls.create(
   to: "+15125550123",
   agent_id: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+  consent: { type: "prior_express_written", captured_at: "2026-11-02T15:04:05Z", source: "Booking form" },
   from: "+15555550100",                # optional when you have one voice number
   context: "Confirm the 3pm appointment on Tuesday.",
   metadata: { "crmId" => "lead_8812" } # up to 20 string pairs, echoed everywhere

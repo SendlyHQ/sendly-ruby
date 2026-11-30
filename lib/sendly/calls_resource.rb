@@ -332,6 +332,13 @@ module Sendly
     #
     # @param to [String] The number to call, in E.164 format (US or Canada)
     # @param agent_id [String] The AI agent that talks on the call
+    # @param consent [Hash] Required, because an AI agent (Sendly's or your
+    #   own) handles every call placed over the API. Your attestation that
+    #   the person agreed to be called: +type+ ("prior_express_written" or
+    #   "prior_express"), +captured_at+ (or +capturedAt+, an ISO 8601
+    #   timestamp, not in the future) and optional +source+ (up to 500
+    #   characters, such as a form URL or CRM record id). Stored with the
+    #   call. Without it the API responds 400 +consent_required+.
     # @param from [String, nil] A voice-enabled number in your workspace.
     #   Optional when the workspace has exactly one; required (the API
     #   responds 400 +from_number_required+) when it has more. Calls can
@@ -345,8 +352,9 @@ module Sendly
     #   webhook.
     # @param idempotency_key [String, nil] Idempotency key for this operation
     # @return [Sendly::Call] The new call (+status+ "ringing", +handled_by+ "agent")
-    # @raise [Sendly::ValidationError] If +to+ or +agent_id+ is missing, or
-    #   HTTP 400 (+invalid_number+, +destination_not_supported+,
+    # @raise [Sendly::ValidationError] If +to+, +agent_id+ or +consent+ is
+    #   missing, or HTTP 400 (+consent_required+, +invalid_number+,
+    #   +destination_not_supported+,
     #   +agent_required+, +invalid_metadata+, +from_number_required+,
     #   +from_number_not_supported+)
     # @raise [Sendly::NotFoundError] HTTP 404 (+voice_not_enabled+,
@@ -368,15 +376,16 @@ module Sendly
     #   call = client.calls.create(
     #     to: "+15555550123",
     #     agent_id: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+    #     consent: { type: "prior_express_written", captured_at: "2026-11-02T15:04:05Z" },
     #     from: "+15555550188",
     #     metadata: { "crmId" => "lead_8812" }
     #   )
     #   puts call.id
-    def create(to:, agent_id:, from: nil, context: nil, metadata: nil, idempotency_key: nil)
+    def create(to:, agent_id:, consent: nil, from: nil, context: nil, metadata: nil, idempotency_key: nil)
       raise ValidationError, "to is required" if to.nil? || to.to_s.empty?
       raise ValidationError, "agent_id is required" if agent_id.nil? || agent_id.to_s.empty?
 
-      body = { to: to, agentId: agent_id }
+      body = { to: to, agentId: agent_id, consent: consent_body(consent) }
       body[:from] = from unless from.nil?
       body[:context] = context unless context.nil?
       body[:metadata] = metadata unless metadata.nil?
@@ -384,6 +393,8 @@ module Sendly
       response = @client.post("/calls", body, idempotency_key: idempotency_key)
       Call.new(response)
     end
+
+    CONSENT_TYPES = %w[prior_express_written prior_express].freeze
 
     # List your workspace's calls, newest first. Live rows are reconciled
     # before they are returned, so a ring past its deadline reads as
@@ -530,6 +541,23 @@ module Sendly
       raise ValidationError, "Call ID is required" if id.nil? || id.to_s.empty?
 
       URI.encode_www_form_component(id)
+    end
+
+    def consent_body(consent)
+      raise ValidationError, "consent is required" unless consent.is_a?(Hash)
+
+      read = ->(*keys) { keys.map { |k| consent[k] }.compact.first }
+      type = read.call(:type, "type")
+      captured_at = read.call(:captured_at, :capturedAt, "captured_at", "capturedAt")
+      source = read.call(:source, "source")
+      unless CONSENT_TYPES.include?(type.to_s)
+        raise ValidationError, "consent type must be one of #{CONSENT_TYPES.join(', ')}"
+      end
+      raise ValidationError, "consent captured_at is required" if captured_at.nil? || captured_at.to_s.empty?
+
+      body = { type: type.to_s, capturedAt: captured_at.respond_to?(:iso8601) ? captured_at.iso8601 : captured_at.to_s }
+      body[:source] = source.to_s unless source.nil?
+      body
     end
   end
 end

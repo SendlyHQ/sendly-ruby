@@ -12,6 +12,7 @@ RSpec.describe 'Calls' do
 
   let(:call_id) { '6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f' }
   let(:agent_id) { '3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b' }
+  let(:consent) { { type: 'prior_express', captured_at: '2026-11-02T15:04:05Z' } }
 
   let(:call_body) do
     {
@@ -97,7 +98,9 @@ RSpec.describe 'Calls' do
         .with(
           headers: { 'Authorization' => "Bearer #{valid_api_key}", 'Content-Type' => 'application/json' },
           body: {
-            to: '+15555550123', agentId: agent_id, from: '+15555550188',
+            to: '+15555550123', agentId: agent_id,
+            consent: { type: 'prior_express_written', capturedAt: '2026-11-02T15:04:05Z', source: 'Booking form' },
+            from: '+15555550188',
             context: 'Confirm the 3pm appointment on Tuesday.',
             metadata: { crmId: 'lead_8812' }
           }.to_json
@@ -105,7 +108,9 @@ RSpec.describe 'Calls' do
         .to_return(json(201, call_body))
 
       call = calls.create(
-        to: '+15555550123', agent_id: agent_id, from: '+15555550188',
+        to: '+15555550123', agent_id: agent_id,
+        consent: { type: 'prior_express_written', captured_at: '2026-11-02T15:04:05Z', source: 'Booking form' },
+        from: '+15555550188',
         context: 'Confirm the 3pm appointment on Tuesday.',
         metadata: { 'crmId' => 'lead_8812' }
       )
@@ -141,12 +146,12 @@ RSpec.describe 'Calls' do
       expect(call.to_h).not_to have_key(:transcript)
     end
 
-    it 'sends only to and agentId when the optional fields are omitted' do
+    it 'sends only to, agentId and consent when the optional fields are omitted' do
       stub = stub_request(:post, "#{base_url}/calls")
-        .with(body: { to: '+15555550123', agentId: agent_id }.to_json)
+        .with(body: { to: '+15555550123', agentId: agent_id, consent: { type: 'prior_express', capturedAt: '2026-11-02T15:04:05Z' } }.to_json)
         .to_return(json(201, call_body))
 
-      calls.create(to: '+15555550123', agent_id: agent_id)
+      calls.create(to: '+15555550123', agent_id: agent_id, consent: consent)
 
       expect(stub).to have_been_requested
     end
@@ -157,18 +162,24 @@ RSpec.describe 'Calls' do
         .with { |req| keys << req.headers['Idempotency-Key'] }
         .to_return(json(201, call_body), json(201, call_body))
 
-      calls.create(to: '+15555550123', agent_id: agent_id)
-      calls.create(to: '+15555550123', agent_id: agent_id, idempotency_key: 'lead-8812-call-1')
+      calls.create(to: '+15555550123', agent_id: agent_id, consent: consent)
+      calls.create(to: '+15555550123', agent_id: agent_id, consent: consent, idempotency_key: 'lead-8812-call-1')
 
       expect(keys[0]).to match(auto_key_pattern)
       expect(keys[1]).to eq('lead-8812-call-1')
     end
 
-    it 'raises ValidationError before any request when to or agent_id is missing' do
+    it 'raises ValidationError before any request when to, agent_id or consent is missing' do
       expect { calls.create(to: '', agent_id: agent_id) }
         .to raise_error(Sendly::ValidationError, 'to is required')
-      expect { calls.create(to: '+15555550123', agent_id: nil) }
+      expect { calls.create(to: '+15555550123', agent_id: nil, consent: consent) }
         .to raise_error(Sendly::ValidationError, 'agent_id is required')
+      expect { calls.create(to: '+15555550123', agent_id: agent_id) }
+        .to raise_error(Sendly::ValidationError, 'consent is required')
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: { type: 'implied', captured_at: '2026-11-02T15:04:05Z' }) }
+        .to raise_error(Sendly::ValidationError, /consent type/)
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: { type: 'prior_express' }) }
+        .to raise_error(Sendly::ValidationError, 'consent captured_at is required')
       expect(a_request(:post, "#{base_url}/calls")).not_to have_been_made
     end
 
@@ -178,7 +189,7 @@ RSpec.describe 'Calls' do
                              'message' => 'Calls cost 10 credits a minute. Current balance: 4.',
                              'creditsNeeded' => 10, 'currentBalance' => 4))
 
-      expect { calls.create(to: '+15555550123', agent_id: agent_id) }
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: consent) }
         .to raise_error(Sendly::InsufficientCreditsError, /Current balance: 4/) { |e|
           expect(e.status_code).to eq(402)
         }
@@ -189,7 +200,7 @@ RSpec.describe 'Calls' do
         .to_return(json(428, 'error' => 'e911_required',
                              'message' => 'Register an emergency address for this number before placing calls.'))
 
-      expect { calls.create(to: '+15555550123', agent_id: agent_id) }
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: consent) }
         .to raise_error(Sendly::APIError, /emergency address/) { |e|
           expect(e.status_code).to eq(428)
         }
@@ -200,7 +211,7 @@ RSpec.describe 'Calls' do
         .to_return(json(503, 'error' => 'voice_unavailable',
                              'message' => "Outbound calling isn't available right now."))
 
-      expect { calls.create(to: '+15555550123', agent_id: agent_id) }
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: consent) }
         .to raise_error(Sendly::ServerError, /isn't available/) { |e|
           expect(e.status_code).to eq(503)
           expect(e).not_to be_a(Sendly::APIError)
@@ -212,7 +223,7 @@ RSpec.describe 'Calls' do
         .to_return(json(400, 'error' => 'agent_required',
                              'message' => 'Calls placed over the API are answered by an AI agent. Pass agentId.'))
 
-      expect { calls.create(to: '+15555550123', agent_id: agent_id) }
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: consent) }
         .to raise_error(Sendly::ValidationError, /Pass agentId/)
     end
 
@@ -221,7 +232,7 @@ RSpec.describe 'Calls' do
         .to_return(json(400, 'error' => 'from_number_not_supported',
                              'message' => 'Calls can only be placed from numbers in the US or Canada right now.'))
 
-      expect { calls.create(to: '+15555550123', agent_id: agent_id, from: '+447700900123') }
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: consent, from: '+447700900123') }
         .to raise_error(Sendly::ValidationError) { |e|
           expect(Sendly::Call::ERROR_CODES).to include(e.response_body['error'])
         }
@@ -232,7 +243,7 @@ RSpec.describe 'Calls' do
         .to_return(json(404, 'error' => 'voice_not_enabled',
                              'message' => 'Voice is not enabled for your account.'))
 
-      expect { calls.create(to: '+15555550123', agent_id: agent_id) }
+      expect { calls.create(to: '+15555550123', agent_id: agent_id, consent: consent) }
         .to raise_error(Sendly::NotFoundError, /not enabled/)
     end
   end
