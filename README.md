@@ -1743,6 +1743,8 @@ puts call.handled_by    # "agent"
 call = client.calls.get(call.id)
 puts call.status        # "ringing" -> "active" -> "completed" (or no_answer, busy, ...)
 puts call.hangup_class  # why it ended, e.g. "agent_agent_hangup"
+puts call.end_reason    # how it ended on the phone network, e.g. "busy" or "blocked"
+puts call.sip_code      # the network's final code on an unanswered call, e.g. 486 or 608
 puts call.credits_charged
 call.transcript&.each { |line| puts "#{line.speaker}: #{line.text}" }
 
@@ -1814,7 +1816,7 @@ An inbound WhatsApp call can read `"phone"` until the carrier labels it.
 
 `call.started`, `call.completed` and `call.recording.ready` webhooks carry
 the same object in snake_case (`channel`, `handled_by`, `hangup_class`,
-`billing`, `metadata`, ...); read it from `event.data`, for example
+`end_reason`, `sip_code`, `billing`, `metadata`, ...); read it from `event.data`, for example
 `event.data[:channel]`.
 
 ### Click-to-call

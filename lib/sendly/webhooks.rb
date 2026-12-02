@@ -91,6 +91,7 @@ module Sendly
     EVENT_NUMBER_FAILED                 = "number.failed"
     EVENT_NUMBER_REQUIREMENTS_REQUIRED  = "number.requirements_required"
     EVENT_NUMBER_RELEASED               = "number.released"
+    EVENT_NUMBER_HEALTH_CHANGED         = "number.health_changed"
     EVENT_WHATSAPP_ACCOUNT_CONNECTED    = "whatsapp_account.connected"
     EVENT_WHATSAPP_ACCOUNT_FAILED       = "whatsapp_account.failed"
     EVENT_WHATSAPP_TEMPLATE_APPROVED    = "whatsapp_template.approved"

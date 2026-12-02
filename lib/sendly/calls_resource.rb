@@ -121,14 +121,17 @@ module Sendly
   # phone call is charged per started minute, "settled" once it has ended,
   # and "unbilled" for calls that are never charged. +hangup_class+ says why
   # the call ended (see {HANGUP_CLASSES}); anything unrecognised arrives as
-  # "ended". +agent_kind+ is the kind of agent that answered ("sendly",
+  # "ended". +end_reason+ says how the call ended on the phone network (see
+  # {END_REASONS}), and +sip_code+ is the network's final response code when an
+  # outgoing call was not answered (486, 480, 608 and so on), +nil+ otherwise.
+  # +agent_kind+ is the kind of agent that answered ("sendly",
   # "custom_llm", "sip" or "websocket", see {AGENT_KINDS}), or +nil+ when no
   # agent handled the call. +agent_fallback+ is true when your own agent
   # could not be reached (or dropped), so Sendly said a short line and
   # transferred the caller or took a message. +transfer+ is the latest
   # {CallTransfer}, or +nil+ when the call was never transferred.
   # +forwarding+ is set only on a call the number forwarded to another phone:
-  # a hash with "to", "outcome", "voicemailTaken" and "missedCallText".
+  # a hash with "to", "outcome", "voicemailTaken", "missedCallText" and "sipCode".
   # +metadata+ is the string map attached on create (+{}+ when none).
   # +scheduled_at+ is when Sendly rings your phone for a call placed with
   # {CallsResource#schedule} (ISO 8601), before and after it rings; +nil+ on
@@ -159,6 +162,10 @@ module Sendly
       permission_removed
       ended
     ].freeze
+    END_REASONS = %w[
+      completed busy declined no_answer unavailable invalid_number blocked rejected
+      network_error cancelled not_placed ended
+    ].freeze
     ERROR_CODES = %w[
       voice_unavailable agents_unavailable voice_not_enabled outbound_calls_not_enabled
       agent_required agent_not_found agent_disabled invalid_metadata from_number_required
@@ -177,7 +184,7 @@ module Sendly
     attr_reader :id, :object, :kind, :direction, :status, :handled_by, :agent_id,
                 :from, :to, :caller_name, :callee_name, :started_at, :answered_at,
                 :ended_at, :duration_secs, :credits_charged, :billing, :hangup_class,
-                :recording_status, :metadata, :transcript, :channel, :agent_kind,
+                :end_reason, :sip_code, :recording_status, :metadata, :transcript, :channel, :agent_kind,
                 :agent_fallback, :transfer, :connect, :scheduled_at, :forwarding, :summary, :handover
 
     # @return [Hash] The raw parsed response
@@ -205,6 +212,8 @@ module Sendly
       @credits_charged = data["creditsCharged"] || data["credits_charged"] || 0
       @billing = data["billing"]
       @hangup_class = data["hangupClass"] || data["hangup_class"]
+      @end_reason = data["endReason"] || data["end_reason"]
+      @sip_code = data["sipCode"] || data["sip_code"]
       @recording_status = data["recordingStatus"] || data["recording_status"]
       @agent_kind = data["agentKind"] || data["agent_kind"]
       @agent_fallback = data.key?("agentFallback") ? data["agentFallback"] : data["agent_fallback"]
@@ -266,7 +275,7 @@ module Sendly
         caller_name: caller_name, callee_name: callee_name, started_at: started_at,
         answered_at: answered_at, ended_at: ended_at, duration_secs: duration_secs,
         credits_charged: credits_charged, billing: billing, hangup_class: hangup_class,
-        recording_status: recording_status, agent_kind: agent_kind,
+        end_reason: end_reason, sip_code: sip_code, recording_status: recording_status, agent_kind: agent_kind,
         agent_fallback: agent_fallback, transfer: transfer&.to_h, forwarding: forwarding, metadata: metadata,
         connect: connect&.to_h, scheduled_at: scheduled_at, transcript: transcript&.map(&:to_h),
         summary: summary&.to_h, handover: handover&.to_h
