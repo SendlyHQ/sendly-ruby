@@ -451,8 +451,54 @@ module Sendly
     end
   end
 
+  class EnterpriseAgentsSubResource
+    def initialize(client)
+      @client = client
+    end
+
+    # Add an agent in one request: their workspace, a hosted opt-in page, a
+    # toll-free number (bought, which costs money, unless the workspace already
+    # has one), the toll-free verification, and optionally an invitation and an
+    # API key. Runs in the background; read progress with #get. The same
+    # external_id always returns the same onboarding, and restarts it from the
+    # failed step when it failed.
+    #
+    # @param external_id [String] Your id for the agent, 1-255 printable ASCII characters
+    # @param name [String] The new workspace's name
+    # @param business [Hash] The business details in the API's camelCase
+    # @param toll_free_number [String, nil] A toll-free number already on the workspace's verification
+    # @param invite [Hash, nil] { email:, role:, sendEmail: }
+    # @param api_key [Hash, nil] { name:, type: }
+    # @param idempotency_key [String, nil] Sent as the Idempotency-Key header
+    # @return [Hash] The onboarding
+    def onboard(external_id:, name:, business:, toll_free_number: nil, invite: nil, api_key: nil, idempotency_key: nil)
+      raise ArgumentError, "external_id is required" if external_id.nil? || external_id.strip.empty?
+      raise ArgumentError, "name is required" if name.nil? || name.strip.empty?
+      raise ArgumentError, "business is required" unless business.is_a?(Hash)
+
+      body = { externalId: external_id, name: name, business: business }
+      body[:tollFreeNumber] = toll_free_number if toll_free_number
+      body[:invite] = invite if invite
+      body[:apiKey] = api_key if api_key
+
+      @client.post("/enterprise/agents", body, idempotency_key: idempotency_key)
+    end
+
+    # Read an onboarding: each step's status and, for a failed step, the exact
+    # error. The first read after the api_key step completes carries the key's
+    # secret in apiKey.key.
+    #
+    # @param onboarding_id [String]
+    # @return [Hash] The onboarding
+    def get(onboarding_id)
+      raise ArgumentError, "Onboarding ID is required" if onboarding_id.nil? || onboarding_id.empty?
+
+      @client.get("/enterprise/agents/#{URI.encode_www_form_component(onboarding_id)}")
+    end
+  end
+
   class EnterpriseResource
-    attr_reader :workspaces, :webhooks, :analytics, :settings, :billing, :credits
+    attr_reader :workspaces, :webhooks, :analytics, :settings, :billing, :credits, :agents
 
     def initialize(client)
       @client = client
@@ -462,6 +508,7 @@ module Sendly
       @settings = EnterpriseSettingsSubResource.new(client)
       @billing = EnterpriseBillingSubResource.new(client)
       @credits = EnterpriseCreditsSubResource.new(client)
+      @agents = EnterpriseAgentsSubResource.new(client)
     end
 
     def get_account

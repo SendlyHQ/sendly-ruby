@@ -30,6 +30,7 @@ require_relative "sendly/rcs_resource"
 require_relative "sendly/short_codes_resource"
 require_relative "sendly/calls_resource"
 require_relative "sendly/voice_resource"
+require_relative "sendly/embed_resource"
 
 # Sendly Ruby SDK
 #

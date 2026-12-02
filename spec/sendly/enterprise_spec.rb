@@ -201,3 +201,49 @@ RSpec.describe Sendly::EnterpriseWorkspacesSubResource do
     end
   end
 end
+
+RSpec.describe Sendly::EnterpriseAgentsSubResource do
+  let(:client) { Sendly::Client.new(api_key: valid_api_key) }
+  let(:agents) { client.enterprise.agents }
+  let(:onboarding_id) { "onb_#{'a' * 32}" }
+  let(:business) { { businessName: 'Ada LLC', website: 'https://ada.example' } }
+
+  def json_ok(body, status: 200)
+    { status: status, body: body.to_json, headers: { 'Content-Type' => 'application/json' } }
+  end
+
+  it 'starts an onboarding with the body and idempotency key' do
+    stub = stub_request(:post, "#{base_url}/enterprise/agents")
+           .with(
+             body: { externalId: 'crm-42', name: 'Ada', business: business, apiKey: { type: 'test' } }.to_json,
+             headers: { 'Idempotency-Key' => 'onboard-42' }
+           )
+           .to_return(json_ok({ 'id' => onboarding_id, 'status' => 'queued', 'steps' => [] }, status: 202))
+
+    result = agents.onboard(external_id: 'crm-42', name: 'Ada', business: business, api_key: { type: 'test' },
+                            idempotency_key: 'onboard-42')
+
+    expect(stub).to have_been_requested
+    expect(result['status']).to eq('queued')
+  end
+
+  it 'needs an external id' do
+    expect { agents.onboard(external_id: ' ', name: 'Ada', business: business) }.to raise_error(ArgumentError)
+  end
+
+  it 'reads an onboarding with its steps' do
+    stub = stub_request(:get, "#{base_url}/enterprise/agents/#{onboarding_id}")
+           .to_return(json_ok({
+                                'id' => onboarding_id,
+                                'status' => 'failed',
+                                'steps' => [{ 'name' => 'workspace', 'status' => 'failed',
+                                              'error' => { 'code' => 'workspace_limit_reached', 'message' => 'Full' } }],
+                                'error' => { 'step' => 'workspace', 'code' => 'workspace_limit_reached', 'message' => 'Full' }
+                              }))
+
+    result = agents.get(onboarding_id)
+
+    expect(stub).to have_been_requested
+    expect(result['error']['code']).to eq('workspace_limit_reached')
+  end
+end

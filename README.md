@@ -1817,6 +1817,110 @@ the same object in snake_case (`channel`, `handled_by`, `hangup_class`,
 `billing`, `metadata`, ...); read it from `event.data`, for example
 `event.data[:channel]`.
 
+### Click-to-call
+
+Place a call that a person takes instead of an AI agent, for a CRM where an
+agent clicks a lead's number. Join it from your own web app, or have Sendly
+ring your phone first and dial the lead once you pick up. The same calling
+hours, do-not-call list, lines and daily minutes apply, `consent:` is
+optional, and the call is charged at the phone call rate.
+Ringing your phone first uses two lines, so that call costs twice the rate from the moment the lead answers, and counts as two lines and twice its minutes toward the daily limit.
+It is switched on
+workspace by workspace; until then these methods raise
+`Sendly::NotFoundError` (`human_calls_not_enabled`).
+
+```ruby
+# Join from a browser: hand call.join.token and call.join.url to your calling client
+call = client.calls.click_to_call(
+  to: "+15125550142",
+  connect: { type: "browser", name: "Dana" },
+  metadata: { "leadId" => "lead_8812" }
+)
+puts call.join.expires_at # ten minutes from now
+
+# If the browser didn't join before the token expired, get a new one
+rejoined = client.calls.join_token(call.id)
+
+# Or ring your own phone first; the lead rings once you pick up
+bridged = client.calls.click_to_call(to: "+15125550142", connect: { type: "phone", number: "+15125550199" })
+puts bridged.connect.number
+```
+
+`join_token` raises `Sendly::APIError` with `status_code` 409 for
+`call_not_joinable` (not placed with connect type `"browser"`) and
+`call_ended`.
+
+### Schedule a call
+
+Have Sendly ring your phone at a time you choose, then dial the lead once you
+pick up. `scheduled_at:` is an ISO 8601 time with a time zone (or a `Time`),
+from 2 minutes to 30 days ahead, and both numbers must be inside calling hours
+then. The call comes back `"scheduled"` and nothing is dialled until that
+time. Then every check runs again (calling hours, do-not-call list, credits,
+lines and daily minutes); one that fails ends the call `"failed"` or
+`"cancelled"` with a `hangup_class` naming it, and it is not retried. It is
+also cancelled if, by then, the API key that scheduled it was revoked, the
+person who scheduled it left the workspace, either of them lost permission to
+place calls, or the account was suspended. Like any call that rings your phone
+first, it uses two lines and costs twice the phone call rate from the moment
+the lead answers.
+
+```ruby
+call = client.calls.schedule(
+  to: "+15125550142",
+  connect: { type: "phone", number: "+15125550199" },
+  scheduled_at: "2026-12-02T15:00:00Z",
+  remind_by_sms: true
+)
+puts call.status, call.scheduled_at # "scheduled", "2026-12-02T15:00:00.000Z"
+
+# Move it while it is still scheduled
+client.calls.reschedule(call.id, scheduled_at: "2026-12-03T16:30:00Z")
+
+# Or cancel it before it rings: "cancelled", hangup_class "schedule_cancelled"
+client.calls.cancel(call.id)
+```
+
+With `remind_by_sms: true`, when your phone doesn't pick up at the scheduled
+time Sendly texts it a reminder from the `from:` number (charged like any SMS,
+and only when that number can text yours). `cancel` and `reschedule` raise
+`Sendly::APIError` with `status_code` 409 for `call_not_scheduled` once the
+call has rung or ended. List scheduled calls with
+`client.calls.list(status: "scheduled")`; `call.scheduled` fires when a call is
+scheduled or moved, and `call.schedule_cancelled` when a scheduled call ends
+before it rings (you cancelled it, or a check failed when it was due;
+`hangup_class` says why).
+
+### Call notes and handover to a person (preview)
+
+Switch call summaries on and Sendly writes notes after each answered agent
+call: a summary, what the caller wanted, the outcome, next steps, sentiment
+and any follow-up time. Writing them costs nothing, and the `call.summarized`
+webhook fires when they are ready. Give an agent a `handover` and it can put
+the caller on hold, ring a person, brief them, and connect the call once they
+press 1 or say yes; if nobody takes it, the agent offers a call back or a
+text. A connected handover fires `call.transferred`.
+
+Both are in preview: until they are on for the workspace, the summary methods
+raise `call_summaries_not_enabled` (404) and sending `handover` raises
+`handover_not_enabled` (403).
+
+```ruby
+client.voice.call_summaries.update(enabled: true)
+
+notes = client.calls.summary(call_id)
+puts notes.summary, notes.caller_intent, notes.next_steps if notes.ready?
+
+client.voice.agents.update(
+  agent_id,
+  handover: {
+    enabled: true,
+    number: "+15125550142",
+    when_to_hand_over: "The caller wants to cancel or asks about billing"
+  }
+)
+```
+
 ### Configure voice
 
 Everything a call depends on is configurable from code with `client.voice`:
@@ -1899,6 +2003,47 @@ contact support. When it says the address couldn't be registered or
 emergency calling couldn't be switched on, try again later. Every API error
 keeps the parsed body on `e.response_body`.
 
+### Forward a number's calls
+
+Ring another US or Canadian phone, such as your mobile, when someone calls
+one of your numbers. When nobody answers within the ring time, the caller can
+leave a voicemail (recorded and transcribed onto the call) and get a text back
+from the number. Saving turns forwarding on straight away (voice on, mode
+`forward`) and replaces the settings as a whole, so anything you leave out goes
+back to its default: 25 seconds of ringing, the caller's number as caller ID
+where the carrier network allows it, voicemail on with a greeting that names
+your business, and no missed-call text. Removing forwarding puts the number
+back to ringing your team in the dashboard.
+
+The missed-call text goes out from the number only when it can send texts
+(toll-free verification or a 10DLC campaign) and the caller has not opted out;
+it costs normal SMS credits, and your business name is added in front unless
+the text already has it. Each forwarded minute costs the inbound rate plus the
+outbound rate. Reads need `calls:read`; saving and removing need a live key
+with `calls:write`. Call forwarding is switched on workspace by workspace;
+until it is on for yours these calls return 404 `forwarding_not_enabled`. A
+`forwardTo` that is the number itself, another of your Sendly numbers, or not
+a US or Canadian number returns 400 `invalid_forward_to`. Each call to a
+forwarding number carries `forwarding` (`to`, `outcome`, `voicemailTaken`,
+`missedCallText`) and sends the `call.forwarded`, `call.missed` and
+`call.voicemail` webhooks.
+
+```ruby
+fwd = client.voice.numbers.set_forwarding(
+  "+15125550123",
+  forward_to: "+15125550199",
+  ring_timeout_secs: 20,
+  missed_call_text: { enabled: true }
+)
+puts fwd.active?, fwd.forward_to # true, +15125550199
+
+current = client.voice.numbers.get_forwarding("+15125550123")
+
+# Stop forwarding; returns the VoiceNumber, ringing the dashboard again
+number = client.voice.numbers.delete_forwarding("+15125550123")
+puts number.voice_mode # ring_dashboard
+```
+
 ### Bring your own agent
 
 An agent's `kind` says who writes the replies: `"sendly"` (the default,
@@ -1969,6 +2114,25 @@ a value this SDK predates comes through unchanged. The result also carries
 `status` (the HTTP or SIP status, or `nil`), `latency_ms` and `signed?`. It
 needs the `calls:write` scope and a live key, sends no Idempotency-Key, and a
 workspace can run 10 tests a minute (`Sendly::RateLimitError` after that).
+
+## Embed
+
+Show Sendly components (a conversation, an inbox, the verification status) inside your own app. Create a short-lived session on your server for each page view and put a URL from `urls` in an iframe. The token works for one workspace and the listed components until it expires, and never reveals your API key. Needs the `sms:read` and `sms:send` scopes.
+
+```ruby
+session = client.embed.create_session(
+  components: ["conversation"],
+  contact_phone: "+15555550123",
+  allowed_origins: ["https://crm.example.com"],
+  expires_in_minutes: 15,
+  theme: { accent_color: "#2563eb", appearance: "system", radius: "md" }
+)
+
+iframe_src = session.urls["conversation"]
+puts session.expires_at, session.test_mode?
+```
+
+Components are `conversation` (needs `contact_phone`), `inbox`, `verification-status` and `call-button` (shown disabled until calling from an embed is available). `allowed_origins` takes 1 to 5 https origins, scheme and host only. `expires_in_minutes` is 15 by default and 60 at most. `read_only: true` hides the composer. With an enterprise master key, `workspace_id` targets a workspace the enterprise owns. While embedded components are off for your account, the call raises a `Sendly::NotFoundError` with code `embed_not_enabled`.
 
 ## Error Handling
 
@@ -2190,6 +2354,43 @@ Three provisioning modes:
 | **Inherit** | `source_workspace_id:` | Shares toll-free number from verified workspace |
 | **Inherit + New Number** | `source_workspace_id:` + `inherit_with_new_number: true` | Copies business info, purchases new number |
 | **Fresh** | `verification: { ... }` | Full business details, new number + carrier approval |
+
+### Add an agent (preview)
+
+`client.enterprise.agents.onboard` adds an agent in one request: their
+workspace, a hosted opt-in page, a toll-free number, the toll-free
+verification, and optionally an invitation and an API key. It runs in the
+background; read progress with `get`. Your account needs the feature turned
+on; until then both calls raise a 403 `feature_disabled` error.
+
+Leave out `toll_free_number` and a toll-free number is bought, which costs
+money. Pass the number already on the workspace's verification to reuse it.
+
+```ruby
+onboarding = client.enterprise.agents.onboard(
+  external_id: "crm-agent-42",
+  name: "Ada Lovelace Insurance",
+  business: {
+    businessName: "Ada Lovelace Insurance LLC",
+    website: "https://adainsurance.example",
+    address: { street: "1 Main St", city: "Austin", state: "TX", zip: "78701" },
+    contact: { firstName: "Ada", lastName: "Lovelace", email: "ada@adainsurance.example", phone: "+15125550100" },
+    brn: "12-3456789",
+    useCase: "Insurance Services",
+    useCaseSummary: "Policy reminders and quotes for customers who opted in.",
+    sampleMessages: "Hi Ada, your policy renews on 1 Jan. Reply STOP to opt out."
+  },
+  api_key: { name: "CRM key", type: "live" }
+)
+
+status = client.enterprise.agents.get(onboarding["id"])
+status["steps"].each { |step| puts "#{step['name']}: #{step['status']}" }
+puts status.dig("apiKey", "key")
+```
+
+The same `external_id` always returns the same onboarding; sent again after a
+failure, it restarts from the failed step. The key's secret appears once, on
+the first read after the `api_key` step completes.
 
 ### Workspace Management
 

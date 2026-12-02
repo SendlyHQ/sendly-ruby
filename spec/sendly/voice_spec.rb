@@ -59,7 +59,7 @@ RSpec.describe 'Voice' do
     expect(voice.numbers).to be_a(Sendly::VoiceNumbersResource)
     expect(voice.agents).to be_a(Sendly::VoiceAgentsResource)
     expect(voice.voices).to be_a(Sendly::VoiceVoicesResource)
-    expect(Sendly::VoiceNumber::VOICE_MODES).to eq(%w[none ring_dashboard agent])
+    expect(Sendly::VoiceNumber::VOICE_MODES).to eq(%w[none ring_dashboard agent forward])
   end
 
   it 'publishes the voice configuration error codes' do
@@ -285,6 +285,71 @@ RSpec.describe 'Voice' do
           expect(e.response_body['suggested']).to eq(suggested)
         }
       end
+    end
+  end
+
+  describe 'numbers forwarding' do
+    let(:forwarding_body) do
+      {
+        'object' => 'voice_forwarding', 'numberId' => number_id, 'phoneNumber' => '+15555550188',
+        'active' => true, 'forwardTo' => '+15555550199', 'ringTimeoutSecs' => 20, 'callerId' => 'caller',
+        'voicemail' => { 'enabled' => true, 'greeting' => nil },
+        'missedCallText' => { 'enabled' => true, 'body' => nil },
+        'createdAt' => '2026-12-01T10:00:00.000Z', 'updatedAt' => '2026-12-01T10:00:00.000Z'
+      }
+    end
+
+    it 'GETs a number\'s forwarding' do
+      stub_request_with_auth(:get, '/voice/numbers/%2B15555550188/forwarding', response_body: forwarding_body)
+
+      fwd = voice.numbers.get_forwarding('+15555550188')
+
+      expect(fwd).to be_a(Sendly::VoiceForwarding)
+      expect(fwd.forward_to).to eq('+15555550199')
+      expect(fwd).to be_active
+      expect(fwd).to be_voicemail_enabled
+      expect(fwd).to be_missed_call_text_enabled
+    end
+
+    it 'PUTs only the fields given, in camelCase, with a caller key' do
+      seen = capture(:put, "/voice/numbers/#{number_id}/forwarding", json(200, forwarding_body))
+
+      voice.numbers.set_forwarding(number_id, forward_to: '+15555550199', ring_timeout_secs: 20,
+                                              missed_call_text: { enabled: true }, idempotency_key: 'fwd-1')
+
+      expect(JSON.parse(seen[0].body)).to eq(
+        'forwardTo' => '+15555550199', 'ringTimeoutSecs' => 20, 'missedCallText' => { 'enabled' => true }
+      )
+      expect(seen[0].headers['Idempotency-Key']).to eq('fwd-1')
+    end
+
+    it 'rejects a blank forward_to before sending' do
+      expect { voice.numbers.set_forwarding(number_id, forward_to: ' ') }.to raise_error(Sendly::ValidationError)
+      expect { voice.numbers.set_forwarding('', forward_to: '+15555550199') }.to raise_error(Sendly::ValidationError)
+    end
+
+    it 'DELETEs forwarding and returns the number' do
+      ringing = number_body.merge('voiceMode' => 'ring_dashboard', 'agentId' => nil)
+      stub_request_with_auth(:delete, '/voice/numbers/%2B15555550188/forwarding', response_body: ringing)
+
+      number = voice.numbers.delete_forwarding('+15555550188')
+
+      expect(number).to be_a(Sendly::VoiceNumber)
+      expect(number.voice_mode).to eq('ring_dashboard')
+    end
+
+    it 'raises NotFoundError on forwarding_not_enabled' do
+      stub_request(:get, "#{base_url}/voice/numbers/#{number_id}/forwarding")
+        .to_return(json(404, 'error' => 'forwarding_not_enabled',
+                             'message' => "Call forwarding isn't switched on for this workspace."))
+
+      expect { voice.numbers.get_forwarding(number_id) }.to raise_error(Sendly::NotFoundError, /forwarding/)
+    end
+
+    it 'reads a forwarded call' do
+      call = Sendly::Call.new('id' => 'c1', 'forwarding' => { 'to' => '+15555550199', 'outcome' => 'answered' })
+      expect(call.forwarding['outcome']).to eq('answered')
+      expect(Sendly::Call::ERROR_CODES).to include('forwarding_not_enabled', 'invalid_forward_to')
     end
   end
 
@@ -721,6 +786,39 @@ RSpec.describe 'Voice' do
       expect(list.first.label).to eq('Ashley (US, warm)')
       expect(list.last.language).to eq('en')
       expect(list.first.to_h).to eq(id: 'ashley', label: 'Ashley (US, warm)', language: 'en')
+    end
+  end
+  describe 'call_summaries' do
+    it 'reads and updates the setting' do
+      stub_request(:get, "#{base_url}/voice/call-summaries")
+        .to_return(json(200, 'object' => 'voice_call_summary_settings', 'enabled' => false))
+      seen = capture(:patch, '/voice/call-summaries',
+                     json(200, 'object' => 'voice_call_summary_settings', 'enabled' => true))
+
+      expect(voice.call_summaries.get).not_to be_enabled
+      expect(voice.call_summaries.update(enabled: true)).to be_enabled
+      expect(JSON.parse(seen.first.body)).to eq('enabled' => true)
+    end
+
+    it 'rejects a non-boolean before calling the API' do
+      expect { voice.call_summaries.update(enabled: 'yes') }.to raise_error(Sendly::ValidationError)
+    end
+  end
+
+  describe 'agent handover' do
+    it 'sends handover in camelCase and reads it back' do
+      body = agent_body.merge('handover' => { 'enabled' => true, 'number' => '+15555550142',
+                                              'whenToHandOver' => 'billing' })
+      seen = capture(:patch, "/voice/agents/#{agent_id}", json(200, body))
+
+      agent = voice.agents.update(agent_id, handover: { enabled: true, number: '+15555550142',
+                                                        when_to_hand_over: 'billing' })
+
+      expect(JSON.parse(seen.first.body)).to eq(
+        'handover' => { 'enabled' => true, 'number' => '+15555550142', 'whenToHandOver' => 'billing' }
+      )
+      expect(agent.handover).to be_enabled
+      expect(agent.handover.when_to_hand_over).to eq('billing')
     end
   end
 end

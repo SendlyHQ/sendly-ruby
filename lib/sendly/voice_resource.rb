@@ -67,14 +67,15 @@ module Sendly
   #
   # +voice_mode+ is one of {VOICE_MODES} and reports how inbound calls are
   # answered: "none" when calls are not answered (always so when voice is off),
-  # "ring_dashboard" when calls ring the team in the dashboard, and "agent"
-  # when an AI agent answers. +agent_id+ is the agent that answers in
+  # "ring_dashboard" when calls ring the team in the dashboard, "agent"
+  # when an AI agent answers, and "forward" when calls ring the phone set
+  # with {VoiceNumbersResource#set_forwarding}. +agent_id+ is the agent that answers in
   # "agent" mode; in the other modes it is whichever agent was last stored,
   # or +nil+. +emergency_address+ is +nil+ until one is registered.
   # +phone_number_type+ (for example "local") and +country_code+ can be
   # +nil+.
   class VoiceNumber
-    VOICE_MODES = %w[none ring_dashboard agent].freeze
+    VOICE_MODES = %w[none ring_dashboard agent forward].freeze
 
     attr_reader :id, :object, :phone_number, :phone_number_type, :country_code,
                 :is_default, :voice_enabled, :voice_mode, :agent_id,
@@ -118,6 +119,61 @@ module Sendly
         is_default: is_default, voice_enabled: voice_enabled, voice_mode: voice_mode,
         agent_id: agent_id, emergency_address: emergency_address&.to_h,
         rate_per_minute: rate_per_minute&.to_h
+      }.compact
+    end
+  end
+
+  # Where a number forwards its calls, and what happens when nobody
+  # answers. +caller_id+ is "caller" (the caller's number, where the carrier
+  # network allows it) or "number" (your number). +voicemail+ and
+  # +missed_call_text+ are hashes with string keys "enabled" plus "greeting"
+  # or "body" (+nil+ uses the default). +active+ is true while the number's
+  # +voice_mode+ is "forward".
+  class VoiceForwarding
+    attr_reader :object, :number_id, :phone_number, :active, :forward_to,
+                :ring_timeout_secs, :caller_id, :voicemail, :missed_call_text,
+                :created_at, :updated_at
+
+    # @return [Hash] The raw parsed response
+    attr_reader :raw
+
+    def initialize(data)
+      data ||= {}
+      @raw = data
+      @object = data["object"] || "voice_forwarding"
+      @number_id = data["numberId"] || data["number_id"]
+      @phone_number = data["phoneNumber"] || data["phone_number"]
+      @active = data["active"]
+      @forward_to = data["forwardTo"] || data["forward_to"]
+      @ring_timeout_secs = data["ringTimeoutSecs"] || data["ring_timeout_secs"]
+      @caller_id = data["callerId"] || data["caller_id"]
+      @voicemail = data["voicemail"] || {}
+      @missed_call_text = data["missedCallText"] || data["missed_call_text"] || {}
+      @created_at = data["createdAt"] || data["created_at"]
+      @updated_at = data["updatedAt"] || data["updated_at"]
+    end
+
+    # @return [Boolean] Whether calls are being forwarded now
+    def active?
+      active == true
+    end
+
+    # @return [Boolean] Whether a missed caller can leave a voicemail
+    def voicemail_enabled?
+      voicemail["enabled"] == true
+    end
+
+    # @return [Boolean] Whether a missed caller gets a text back
+    def missed_call_text_enabled?
+      missed_call_text["enabled"] == true
+    end
+
+    def to_h
+      {
+        object: object, number_id: number_id, phone_number: phone_number, active: active,
+        forward_to: forward_to, ring_timeout_secs: ring_timeout_secs, caller_id: caller_id,
+        voicemail: voicemail, missed_call_text: missed_call_text,
+        created_at: created_at, updated_at: updated_at
       }.compact
     end
   end
@@ -235,7 +291,7 @@ module Sendly
     attr_reader :id, :object, :name, :enabled, :voice, :voice_label, :language,
                 :greeting, :instructions, :tools, :can_send_sms, :calls_handled,
                 :avg_duration_secs, :created_at, :updated_at, :kind, :connection,
-                :has_signing_secret, :signing_secret
+                :has_signing_secret, :signing_secret, :handover
 
     # @return [Hash] The raw parsed response
     attr_reader :raw
@@ -258,6 +314,7 @@ module Sendly
       @has_signing_secret = data.key?("hasSigningSecret") ? data["hasSigningSecret"] : data["has_signing_secret"]
       @signing_secret = data["signingSecret"] || data["signing_secret"]
       @tools = VoiceAgentTools.new(data["tools"])
+      @handover = data["handover"].is_a?(Hash) ? VoiceAgentHandover.new(data["handover"]) : nil
       @can_send_sms = data.key?("canSendSms") ? data["canSendSms"] : data["can_send_sms"]
       @calls_handled = data["callsHandled"] || data["calls_handled"] || 0
       @avg_duration_secs = data["avgDurationSecs"] || data["avg_duration_secs"] || 0
@@ -286,10 +343,51 @@ module Sendly
         id: id, object: object, name: name, enabled: enabled, voice: voice,
         voice_label: voice_label, language: language, greeting: greeting,
         instructions: instructions, kind: kind, connection: connection&.to_h,
-        has_signing_secret: has_signing_secret, tools: tools.to_h, can_send_sms: can_send_sms,
+        has_signing_secret: has_signing_secret, tools: tools.to_h, handover: handover&.to_h,
+        can_send_sms: can_send_sms,
         calls_handled: calls_handled, avg_duration_secs: avg_duration_secs,
         created_at: created_at, updated_at: updated_at
       }.compact
+    end
+  end
+
+  # An agent's warm handover to a person (preview). The agent puts the
+  # caller on hold, rings +number+, briefs the person and connects them once
+  # they press 1 or say yes; otherwise it offers a call back or a text.
+  class VoiceAgentHandover
+    attr_reader :enabled, :number, :when_to_hand_over
+
+    def initialize(data)
+      data ||= {}
+      @enabled = data["enabled"] == true
+      @number = data["number"]
+      @when_to_hand_over = data["whenToHandOver"] || data["when_to_hand_over"] || ""
+    end
+
+    def enabled?
+      enabled == true
+    end
+
+    def to_h
+      { enabled: enabled, number: number, when_to_hand_over: when_to_hand_over }
+    end
+  end
+
+  # The workspace's call summaries setting (preview).
+  class VoiceCallSummarySettings
+    attr_reader :enabled
+
+    def initialize(data)
+      data ||= {}
+      @enabled = data["enabled"] == true
+    end
+
+    def enabled?
+      enabled == true
+    end
+
+    def to_h
+      { enabled: enabled }
     end
   end
 
@@ -470,6 +568,7 @@ module Sendly
   module VoiceInput
     OMIT = Object.new.freeze
     TOOL_KEYS = { "send_sms" => "sendSms", "transfer_to" => "transferTo" }.freeze
+    HANDOVER_KEYS = { "when_to_hand_over" => "whenToHandOver" }.freeze
     CONNECTION_KEYS = {
       "base_url" => "baseUrl", "api_key" => "apiKey", "media_encryption" => "mediaEncryption",
       "audio_format" => "audioFormat", "auth_token" => "authToken",
@@ -506,8 +605,17 @@ module Sendly
       end
     end
 
+    def handover_body(handover)
+      return nil if handover.nil?
+      raise ValidationError, "handover must be a Hash" unless handover.is_a?(Hash)
+
+      handover.each_with_object({}) do |(key, value), out|
+        out[HANDOVER_KEYS.fetch(key.to_s, key.to_s)] = value
+      end
+    end
+
     def agent_body(name:, enabled:, voice:, language:, greeting:, instructions:, tools:,
-                   kind: nil, connection: nil, rotate_signing_secret: nil)
+                   kind: nil, connection: nil, rotate_signing_secret: nil, handover: nil)
       body = {}
       body[:name] = name unless name.nil?
       body[:enabled] = enabled unless enabled.nil?
@@ -519,6 +627,7 @@ module Sendly
       body[:kind] = kind unless kind.nil?
       body[:connection] = connection_body(connection) unless connection.nil?
       body[:rotateSigningSecret] = true if rotate_signing_secret == true
+      body[:handover] = handover_body(handover) unless handover.nil?
       body
     end
   end
@@ -676,6 +785,74 @@ module Sendly
       response = @client.post(path, body, idempotency_key: idempotency_key)
       VoiceNumber.new(response)
     end
+
+    # Get where a number forwards its calls. Needs the +calls:read+ scope and
+    # call forwarding switched on for the workspace.
+    #
+    # @param number [String] The number's id or its E.164 phone number
+    # @return [Sendly::VoiceForwarding]
+    # @raise [Sendly::ValidationError] If +number+ is blank
+    # @raise [Sendly::NotFoundError] HTTP 404 +forwarding_not_enabled+,
+    #   +number_not_found+ or +forwarding_not_found+
+    #
+    # @example
+    #   fwd = client.voice.numbers.get_forwarding("+15555550188")
+    #   puts fwd.forward_to
+    def get_forwarding(number)
+      VoiceForwarding.new(@client.get("#{VoiceInput.number_path(number)}/forwarding"))
+    end
+
+    # Forward a number's calls to another phone, with voicemail and a
+    # missed-call text for callers nobody answers. Saving turns forwarding
+    # on. Needs the +calls:write+ scope and a live API key.
+    #
+    # @param number [String] The number's id or its E.164 phone number
+    # @param forward_to [String] The US or Canadian phone to ring, in E.164
+    # @param ring_timeout_secs [Integer, nil] 10 to 60, default 25
+    # @param caller_id [String, nil] "caller" (default) or "number"
+    # @param voicemail [Hash, nil] +{ enabled:, greeting: }+, on by default
+    # @param missed_call_text [Hash, nil] +{ enabled:, body: }+, off by
+    #   default; sent only when the number may send SMS and the caller has
+    #   not opted out, at normal SMS credits
+    # @param idempotency_key [String, nil] Sent as the Idempotency-Key header
+    # @return [Sendly::VoiceForwarding]
+    # @raise [Sendly::ValidationError] If +number+ or +forward_to+ is blank,
+    #   or HTTP 400 +invalid_request+ / +invalid_forward_to+
+    # @raise [Sendly::NotFoundError] HTTP 404 +forwarding_not_enabled+ or
+    #   +number_not_found+
+    #
+    # @example
+    #   client.voice.numbers.set_forwarding(
+    #     "+15555550188",
+    #     forward_to: "+15555550199",
+    #     missed_call_text: { enabled: true }
+    #   )
+    def set_forwarding(number, forward_to:, ring_timeout_secs: nil, caller_id: nil, voicemail: nil,
+                       missed_call_text: nil, idempotency_key: nil)
+      path = "#{VoiceInput.number_path(number)}/forwarding"
+      VoiceInput.require_text!(forward_to, "forward_to is required")
+
+      body = { forwardTo: forward_to }
+      body[:ringTimeoutSecs] = ring_timeout_secs unless ring_timeout_secs.nil?
+      body[:callerId] = caller_id.to_s unless caller_id.nil?
+      body[:voicemail] = voicemail unless voicemail.nil?
+      body[:missedCallText] = missed_call_text unless missed_call_text.nil?
+
+      VoiceForwarding.new(@client.put(path, body, idempotency_key: idempotency_key))
+    end
+
+    # Stop forwarding a number's calls and remove its settings. A number that
+    # was forwarding goes back to ringing the dashboard.
+    #
+    # @param number [String] The number's id or its E.164 phone number
+    # @param idempotency_key [String, nil] Sent as the Idempotency-Key header
+    # @return [Sendly::VoiceNumber] The number after the change
+    # @raise [Sendly::NotFoundError] HTTP 404 +forwarding_not_found+,
+    #   +forwarding_not_enabled+ or +number_not_found+
+    def delete_forwarding(number, idempotency_key: nil)
+      path = "#{VoiceInput.number_path(number)}/forwarding"
+      VoiceNumber.new(@client.delete(path, idempotency_key: idempotency_key))
+    end
   end
 
   # The AI agents that answer and place your phone calls. Reached as
@@ -771,13 +948,13 @@ module Sendly
     #   )
     #   secret = agent.signing_secret # shown only now
     def create(name:, enabled: nil, voice: nil, language: nil, greeting: nil, instructions: nil,
-               tools: nil, kind: nil, connection: nil, idempotency_key: nil)
+               tools: nil, kind: nil, connection: nil, handover: nil, idempotency_key: nil)
       VoiceInput.require_text!(name, "name is required")
 
       body = VoiceInput.agent_body(
         name: name, enabled: enabled, voice: voice, language: language,
         greeting: greeting, instructions: instructions, tools: tools,
-        kind: kind, connection: connection
+        kind: kind, connection: connection, handover: handover
       )
       response = @client.post("/voice/agents", body, idempotency_key: idempotency_key)
       VoiceAgent.new(response)
@@ -848,12 +1025,14 @@ module Sendly
     # @example Rotate your own agent's signing secret
     #   secret = client.voice.agents.update(agent.id, rotate_signing_secret: true).signing_secret
     def update(id, name: nil, enabled: nil, voice: nil, language: nil, greeting: nil, instructions: nil,
-               tools: nil, kind: nil, connection: nil, rotate_signing_secret: nil, idempotency_key: nil)
+               tools: nil, kind: nil, connection: nil, rotate_signing_secret: nil, handover: nil,
+               idempotency_key: nil)
       path = VoiceInput.agent_path(id)
       body = VoiceInput.agent_body(
         name: name, enabled: enabled, voice: voice, language: language,
         greeting: greeting, instructions: instructions, tools: tools,
-        kind: kind, connection: connection, rotate_signing_secret: rotate_signing_secret
+        kind: kind, connection: connection, rotate_signing_secret: rotate_signing_secret,
+        handover: handover
       )
 
       response = @client.patch(path, body, idempotency_key: idempotency_key)
@@ -1008,11 +1187,46 @@ module Sendly
     # @return [VoiceVoicesResource] The voices agents can speak with
     attr_reader :voices
 
+    # @return [VoiceCallSummariesResource] Whether AI notes are written after each answered call
+    attr_reader :call_summaries
+
     def initialize(client)
       @client = client
       @numbers = VoiceNumbersResource.new(client)
       @agents = VoiceAgentsResource.new(client)
       @voices = VoiceVoicesResource.new(client)
+      @call_summaries = VoiceCallSummariesResource.new(client)
+    end
+  end
+
+  # Whether Sendly writes AI notes after each answered call (preview).
+  # Reached as +client.voice.call_summaries+. Until the preview is on for
+  # the workspace, both methods raise HTTP 404 +call_summaries_not_enabled+.
+  class VoiceCallSummariesResource
+    def initialize(client)
+      @client = client
+    end
+
+    # Read the setting. Requires the +calls:read+ scope.
+    #
+    # @return [Sendly::VoiceCallSummarySettings]
+    def get
+      VoiceCallSummarySettings.new(@client.get("/voice/call-summaries"))
+    end
+
+    # Switch AI notes on or off. Writing them costs nothing. Requires the
+    # +calls:write+ scope, a live key and a role that can change settings.
+    #
+    # @param enabled [Boolean]
+    # @return [Sendly::VoiceCallSummarySettings]
+    #
+    # @example
+    #   client.voice.call_summaries.update(enabled: true)
+    def update(enabled:, idempotency_key: nil)
+      raise ValidationError, "enabled must be true or false" unless [true, false].include?(enabled)
+
+      response = @client.patch("/voice/call-summaries", { enabled: enabled }, idempotency_key: idempotency_key)
+      VoiceCallSummarySettings.new(response)
     end
   end
 end

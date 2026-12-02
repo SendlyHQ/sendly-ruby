@@ -57,6 +57,52 @@ module Sendly
     end
   end
 
+  # How the person on a call placed with {CallsResource#click_to_call} joins
+  # it. +type+ is "browser" when they join from a browser with a join token,
+  # or "phone" when Sendly rang their phone (+number+) first and then dialled
+  # the call's number. +answered_at+ is when that phone picked up; nil until
+  # then, and always for "browser".
+  class CallConnect
+    attr_reader :type, :number, :answered_at
+
+    def initialize(data)
+      data ||= {}
+      @type = data["type"]
+      @number = data["number"]
+      @answered_at = data["answeredAt"] || data["answered_at"]
+    end
+
+    def browser?
+      type == "browser"
+    end
+
+    def phone?
+      type == "phone"
+    end
+
+    def to_h
+      { type: type, number: number, answered_at: answered_at }
+    end
+  end
+
+  # What a browser needs to join a call placed with connect type "browser":
+  # a signed +token+ for that call only, the +url+ the calling client
+  # connects to, and +expires_at+, ten minutes after it was issued.
+  class CallJoin
+    attr_reader :token, :url, :expires_at
+
+    def initialize(data)
+      data ||= {}
+      @token = data["token"]
+      @url = data["url"]
+      @expires_at = data["expiresAt"] || data["expires_at"]
+    end
+
+    def to_h
+      { token: token, url: url, expires_at: expires_at }
+    end
+  end
+
   # A phone call placed or received by one of your workspace's numbers.
   #
   # +kind+ is "pstn" for a phone call and "internal" for a browser-to-browser
@@ -65,8 +111,9 @@ module Sendly
   # dashboard) or "browser" (see {CHANNELS}); a value this SDK predates
   # comes through unchanged, and it is nil when the API doesn't send one.
   # An inbound WhatsApp call can read "phone" until the carrier labels it.
-  # +status+ is "ringing" or "active" while the call
-  # is live and one of the terminal values ("completed", "no_answer", "busy",
+  # +status+ is "scheduled" while a call placed with
+  # {CallsResource#schedule} waits for +scheduled_at+, "ringing" or "active"
+  # while the call is live, and one of the terminal values ("completed", "no_answer", "busy",
   # "cancelled", "declined", "failed") once it has ended; "suspended" can
   # appear on an internal call whose media dropped and may recover.
   # +handled_by+ says whether an AI agent ("agent") or the team in the
@@ -80,11 +127,16 @@ module Sendly
   # could not be reached (or dropped), so Sendly said a short line and
   # transferred the caller or took a message. +transfer+ is the latest
   # {CallTransfer}, or +nil+ when the call was never transferred.
+  # +forwarding+ is set only on a call the number forwarded to another phone:
+  # a hash with "to", "outcome", "voicemailTaken" and "missedCallText".
   # +metadata+ is the string map attached on create (+{}+ when none).
+  # +scheduled_at+ is when Sendly rings your phone for a call placed with
+  # {CallsResource#schedule} (ISO 8601), before and after it rings; +nil+ on
+  # every other call.
   # +transcript+ is only present on {CallsResource#get} for agent-handled
   # calls and is +nil+ otherwise.
   class Call
-    STATUSES = %w[ringing active completed no_answer busy cancelled declined failed suspended].freeze
+    STATUSES = %w[scheduled ringing active completed no_answer busy cancelled declined failed suspended].freeze
     LIVE_STATUSES = %w[ringing active].freeze
     DIRECTIONS = %w[inbound outbound].freeze
     KINDS = %w[pstn internal].freeze
@@ -102,6 +154,9 @@ module Sendly
       transferred voicemail voicemail_unavailable
       setup_failed agent_dispatch_failed agent_api_unreachable agent_already_ended
       agent_remote_hangup agent_byo_failed
+      schedule_cancelled outside_calling_hours do_not_call insufficient_credits lines_busy
+      daily_call_limit calls_not_enabled account_suspended key_revoked member_removed
+      permission_removed
       ended
     ].freeze
     ERROR_CODES = %w[
@@ -114,14 +169,16 @@ module Sendly
       invalid_address e911_not_applicable voice_attach_failed carrier_refused
       from_number_not_supported byo_agents_not_enabled agent_kind_unsupported
       transfer_to_required outbound_not_enabled call_not_active call_not_transferable
-      transfer_in_progress
+      transfer_in_progress human_calls_not_enabled call_not_joinable call_ended
+      call_not_scheduled forwarding_not_enabled forwarding_not_found invalid_forward_to
+      call_summaries_not_enabled handover_not_enabled
     ].freeze
 
     attr_reader :id, :object, :kind, :direction, :status, :handled_by, :agent_id,
                 :from, :to, :caller_name, :callee_name, :started_at, :answered_at,
                 :ended_at, :duration_secs, :credits_charged, :billing, :hangup_class,
                 :recording_status, :metadata, :transcript, :channel, :agent_kind,
-                :agent_fallback, :transfer
+                :agent_fallback, :transfer, :connect, :scheduled_at, :forwarding, :summary, :handover
 
     # @return [Hash] The raw parsed response
     attr_reader :raw
@@ -153,9 +210,16 @@ module Sendly
       @agent_fallback = data.key?("agentFallback") ? data["agentFallback"] : data["agent_fallback"]
       transfer = data["transfer"]
       @transfer = transfer.is_a?(Hash) ? CallTransfer.new(transfer) : nil
+      forwarding = data["forwarding"]
+      @forwarding = forwarding.is_a?(Hash) ? forwarding : nil
       @metadata = data["metadata"] || {}
+      connect = data["connect"]
+      @connect = connect.is_a?(Hash) ? CallConnect.new(connect) : nil
+      @scheduled_at = data["scheduledAt"] || data["scheduled_at"]
       lines = data["transcript"]
       @transcript = lines.is_a?(Array) ? lines.map { |l| CallTranscriptLine.new(l) } : nil
+      @summary = data["summary"].is_a?(Hash) ? CallSummary.new(data["summary"]) : nil
+      @handover = data["handover"].is_a?(Hash) ? CallHandover.new(data["handover"]) : nil
     end
 
     # @return [Boolean] Whether the call is still ringing or in progress
@@ -165,7 +229,12 @@ module Sendly
 
     # @return [Boolean] Whether the call has reached a terminal status
     def ended?
-      !status.nil? && !live? && status != "suspended"
+      !status.nil? && !live? && !scheduled? && status != "suspended"
+    end
+
+    # @return [Boolean] Whether the call is waiting for its +scheduled_at+
+    def scheduled?
+      status == "scheduled"
     end
 
     def answered?
@@ -198,9 +267,96 @@ module Sendly
         answered_at: answered_at, ended_at: ended_at, duration_secs: duration_secs,
         credits_charged: credits_charged, billing: billing, hangup_class: hangup_class,
         recording_status: recording_status, agent_kind: agent_kind,
-        agent_fallback: agent_fallback, transfer: transfer&.to_h, metadata: metadata,
-        transcript: transcript&.map(&:to_h)
+        agent_fallback: agent_fallback, transfer: transfer&.to_h, forwarding: forwarding, metadata: metadata,
+        connect: connect&.to_h, scheduled_at: scheduled_at, transcript: transcript&.map(&:to_h),
+        summary: summary&.to_h, handover: handover&.to_h
       }.compact
+    end
+  end
+
+  # AI-written notes on an answered call (preview), from
+  # {CallsResource#summary} or {Call#summary}. +status+ is "none",
+  # "pending", "ready", "failed" or "skipped"; the text fields are set only
+  # when {#ready?}.
+  class CallSummary
+    STATUSES = %w[none pending ready failed skipped].freeze
+    SENTIMENTS = %w[positive neutral negative mixed].freeze
+
+    attr_reader :call_id, :status, :summary, :caller_intent, :outcome, :next_steps,
+                :sentiment, :follow_up_at, :failure_reason, :completed_at
+
+    def initialize(data)
+      data ||= {}
+      @call_id = data["callId"] || data["call_id"]
+      @status = data["status"]
+      @summary = data["summary"]
+      @caller_intent = data["callerIntent"] || data["caller_intent"]
+      @outcome = data["outcome"]
+      @next_steps = data["nextSteps"] || data["next_steps"] || []
+      @sentiment = data["sentiment"]
+      @follow_up_at = data["followUpAt"] || data["follow_up_at"]
+      @failure_reason = data["failureReason"] || data["failure_reason"]
+      @completed_at = data["completedAt"] || data["completed_at"]
+    end
+
+    def ready?
+      status == "ready"
+    end
+
+    def to_h
+      {
+        call_id: call_id, status: status, summary: summary, caller_intent: caller_intent,
+        outcome: outcome, next_steps: next_steps, sentiment: sentiment,
+        follow_up_at: follow_up_at, failure_reason: failure_reason, completed_at: completed_at
+      }.compact
+    end
+  end
+
+  # An AI agent's warm handover to a person (preview). +status+ is
+  # "dialing", "connected" or "failed"; +accepted_by+ is "keypad" or "voice".
+  class CallHandover
+    attr_reader :to, :status, :reason, :briefing, :failure_reason, :accepted_by,
+                :started_at, :connected_at
+
+    def initialize(data)
+      data ||= {}
+      @to = data["to"]
+      @status = data["status"]
+      @reason = data["reason"]
+      @briefing = data["briefing"]
+      @failure_reason = data["failureReason"] || data["failure_reason"]
+      @accepted_by = data["acceptedBy"] || data["accepted_by"]
+      @started_at = data["startedAt"] || data["started_at"]
+      @connected_at = data["connectedAt"] || data["connected_at"]
+    end
+
+    def connected?
+      status == "connected"
+    end
+
+    def to_h
+      {
+        to: to, status: status, reason: reason, briefing: briefing,
+        failure_reason: failure_reason, accepted_by: accepted_by,
+        started_at: started_at, connected_at: connected_at
+      }.compact
+    end
+  end
+
+  # A call placed with {CallsResource#click_to_call}, as that method and
+  # {CallsResource#join_token} return it: a {Call} with +join+, what a
+  # browser needs to join it, or nil when +connect.type+ is "phone".
+  class HumanCall < Call
+    attr_reader :join
+
+    def initialize(data)
+      super
+      join = (data || {})["join"]
+      @join = join.is_a?(Hash) ? CallJoin.new(join) : nil
+    end
+
+    def to_h
+      super.merge(join: join&.to_h).compact
     end
   end
 
@@ -395,6 +551,167 @@ module Sendly
     end
 
     CONSENT_TYPES = %w[prior_express_written prior_express].freeze
+    CONNECT_TYPES = %w[browser phone].freeze
+
+    # Place a call that a person takes instead of an AI agent. Returns at
+    # once with the call +ringing+. Requires the +calls:write+ scope, a live
+    # key, and click-to-call switched on for the workspace. The same calling
+    # hours (8am to 9pm at the recipient's local time), do-not-call list,
+    # lines and daily minutes apply as for any call, and it is charged at the
+    # phone call rate.
+    # Ringing your phone first uses two lines, so that call costs twice the
+    # rate from the moment the lead answers, and counts as two lines and
+    # twice its minutes toward the daily limit.
+    #
+    # @param to [String] The number to call, in E.164 format (US or Canada)
+    # @param connect [Hash] +{ type: "browser" }+ to join from your own web
+    #   app with the token in +join+, or +{ type: "phone", number: "+1..." }+
+    #   to have Sendly ring that phone first and dial +to+ once it picks up.
+    #   An optional +name+ (up to 100 characters) is shown as the caller.
+    # @param from [String, nil] A local voice-enabled number to call from
+    # @param record [Boolean, nil] Record the call, or not. Defaults to the
+    #   workspace setting. Nothing announces the recording, so tell the
+    #   other person.
+    # @param max_duration_secs [Integer, nil] Longest the call may run once
+    #   answered, 60-3600
+    # @param consent [Hash, nil] Optional consent attestation, stored with the call
+    # @param metadata [Hash{String => String}, nil] Up to 20 string pairs
+    # @param idempotency_key [String, nil] Idempotency key for this operation
+    # @return [Sendly::HumanCall] The new call, with +join+ for a browser call
+    # @raise [Sendly::ValidationError] If +to+ or +connect+ is malformed
+    # @raise [Sendly::NotFoundError] HTTP 404 +human_calls_not_enabled+
+    # @raise [Sendly::APIError] HTTP 409 +do_not_call+ / +lines_busy+, 422
+    #   +outside_calling_hours+, 428 +e911_required+
+    #
+    # @example
+    #   call = client.calls.click_to_call(to: "+15555550123", connect: { type: "browser", name: "Dana" })
+    #   puts call.join.url, call.join.expires_at
+    def click_to_call(to:, connect:, from: nil, record: nil, max_duration_secs: nil, consent: nil,
+                      metadata: nil, idempotency_key: nil)
+      raise ValidationError, "to is required" if to.nil? || to.to_s.empty?
+
+      body = { to: to, connect: connect_body(connect) }
+      body[:from] = from unless from.nil?
+      body[:record] = record unless record.nil?
+      body[:maxDurationSecs] = max_duration_secs unless max_duration_secs.nil?
+      body[:consent] = consent_body(consent) unless consent.nil?
+      body[:metadata] = metadata unless metadata.nil?
+
+      response = @client.post("/calls", body, idempotency_key: idempotency_key)
+      HumanCall.new(response)
+    end
+
+    # Get a new join token for a call placed with connect type "browser",
+    # for a browser that didn't join before its token expired. Once a
+    # browser has joined, leaving ends the call. Each token lets one
+    # browser join this call only and stops working after ten minutes.
+    # Requires the +calls:write+ scope and a live key.
+    #
+    # @param id [String] Call identifier
+    # @return [Sendly::HumanCall] The call, with a new +join+
+    # @raise [Sendly::NotFoundError] HTTP 404 +call_not_found+
+    # @raise [Sendly::APIError] HTTP 409 +call_not_joinable+ / +call_ended+
+    def join_token(id)
+      encoded_id = encode_id!(id)
+      response = @client.post("/calls/#{encoded_id}/token", {})
+      HumanCall.new(response)
+    end
+
+    # Schedule a call that rings your phone first, then dials +to+ once you
+    # pick up, at +scheduled_at+. Returns at once with the call "scheduled";
+    # nothing is dialled until then. Requires the +calls:write+ scope, a live
+    # key, and click-to-call switched on for the workspace.
+    #
+    # At that time every check runs again (calling hours, do-not-call list,
+    # credits, lines and daily minutes); one that fails ends the call
+    # "failed" or "cancelled" with a +hangup_class+ naming it, and it is not
+    # retried. Like any call that rings your phone first, it uses two lines
+    # and costs twice the phone call rate from the moment +to+ answers.
+    #
+    # @param to [String] The number to call, in E.164 format (US or Canada)
+    # @param connect [Hash] +{ type: "phone", number: "+1..." }+: your own
+    #   phone, rung first. An optional +name+ (up to 100 characters) is shown
+    #   as the caller.
+    # @param scheduled_at [String, Time] When to ring your phone (ISO 8601 with a
+    #   time zone), 2 minutes to 30 days ahead. Both numbers must be inside
+    #   calling hours then.
+    # @param remind_by_sms [Boolean, nil] Text your phone a reminder from the
+    #   +from+ number when it doesn't pick up at the scheduled time. Sent only
+    #   when that number can text yours, and charged like any SMS.
+    # @param from [String, nil] A local voice-enabled number to call from
+    # @param record [Boolean, nil] Record the call, or not. Defaults to the
+    #   workspace setting.
+    # @param max_duration_secs [Integer, nil] Longest the call may run once
+    #   answered, 60-3600
+    # @param consent [Hash, nil] Optional consent attestation, stored with the call
+    # @param metadata [Hash{String => String}, nil] Up to 20 string pairs
+    # @param idempotency_key [String, nil] Idempotency key for this operation
+    # @return [Sendly::HumanCall] The call, "scheduled", with +scheduled_at+
+    # @raise [Sendly::ValidationError] If +to+, +connect+ or +scheduled_at+ is
+    #   malformed, HTTP 400 +invalid_request+ (+scheduled_at+ not 2 minutes
+    #   to 30 days ahead) or HTTP 422 +outside_calling_hours+
+    # @raise [Sendly::NotFoundError] HTTP 404 +human_calls_not_enabled+
+    # @raise [Sendly::APIError] HTTP 503 +voice_unavailable+
+    #
+    # @example
+    #   call = client.calls.schedule(to: "+15555550123", connect: { type: "phone", number: "+15555550142" },
+    #                                scheduled_at: "2026-12-02T15:00:00Z", remind_by_sms: true)
+    #   puts call.status, call.scheduled_at
+    def schedule(to:, connect:, scheduled_at:, remind_by_sms: nil, from: nil, record: nil,
+                 max_duration_secs: nil, consent: nil, metadata: nil, idempotency_key: nil)
+      raise ValidationError, "to is required" if to.nil? || to.to_s.empty?
+
+      type = connect.is_a?(Hash) ? (connect[:type] || connect["type"]).to_s : nil
+      raise ValidationError, "connect type must be phone for a scheduled call" unless type == "phone"
+
+      body = { to: to, connect: connect_body(connect), scheduledAt: scheduled_at_value!(scheduled_at) }
+      body[:remindBySms] = remind_by_sms unless remind_by_sms.nil?
+      body[:from] = from unless from.nil?
+      body[:record] = record unless record.nil?
+      body[:maxDurationSecs] = max_duration_secs unless max_duration_secs.nil?
+      body[:consent] = consent_body(consent) unless consent.nil?
+      body[:metadata] = metadata unless metadata.nil?
+
+      response = @client.post("/calls", body, idempotency_key: idempotency_key)
+      HumanCall.new(response)
+    end
+
+    # Cancel a scheduled call before it rings. It becomes "cancelled" with
+    # +hangup_class+ "schedule_cancelled"; cancelling it again returns it as
+    # it is. Requires the +calls:write+ scope and a live key.
+    #
+    # @param id [String] Call identifier
+    # @param idempotency_key [String, nil] Idempotency key for this operation
+    # @return [Sendly::Call] The cancelled call
+    # @raise [Sendly::NotFoundError] HTTP 404 +call_not_found+
+    # @raise [Sendly::APIError] HTTP 409 +call_not_scheduled+ (already rang or ended)
+    def cancel(id, idempotency_key: nil)
+      encoded_id = encode_id!(id)
+      response = @client.post("/calls/#{encoded_id}/cancel", {}, idempotency_key: idempotency_key)
+      Call.new(response)
+    end
+
+    # Move a scheduled call to a new time, while it is still "scheduled".
+    # Requires the +calls:write+ scope and a live key.
+    #
+    # @param id [String] Call identifier
+    # @param scheduled_at [String, Time] The new time (ISO 8601 with a time zone),
+    #   2 minutes to 30 days ahead
+    # @param idempotency_key [String, nil] Idempotency key for this operation
+    # @return [Sendly::Call] The call, still "scheduled", with the new +scheduled_at+
+    # @raise [Sendly::ValidationError] If +id+ or +scheduled_at+ is missing,
+    #   HTTP 400 +invalid_request+ or HTTP 422 +outside_calling_hours+
+    # @raise [Sendly::NotFoundError] HTTP 404 +call_not_found+
+    # @raise [Sendly::APIError] HTTP 409 +call_not_scheduled+, 503 +voice_unavailable+
+    #
+    # @example
+    #   call = client.calls.reschedule(call.id, scheduled_at: "2026-12-03T16:30:00Z")
+    def reschedule(id, scheduled_at:, idempotency_key: nil)
+      encoded_id = encode_id!(id)
+      body = { scheduledAt: scheduled_at_value!(scheduled_at) }
+      response = @client.patch("/calls/#{encoded_id}", body, idempotency_key: idempotency_key)
+      Call.new(response)
+    end
 
     # List your workspace's calls, newest first. Live rows are reconciled
     # before they are returned, so a ring past its deadline reads as
@@ -535,12 +852,54 @@ module Sendly
       CallRecording.new(response)
     end
 
+    # Fetch a call's AI notes (preview). Notes are written shortly after an
+    # answered agent call ends, once call summaries are on
+    # ({VoiceCallSummariesResource#update}). Requires the +calls:read+ scope.
+    #
+    # @param id [String] Call identifier
+    # @return [Sendly::CallSummary]
+    # @raise [Sendly::NotFoundError] HTTP 404 +call_not_found+ or
+    #   +call_summaries_not_enabled+
+    #
+    # @example
+    #   notes = client.calls.summary(call.id)
+    #   puts notes.summary if notes.ready?
+    def summary(id)
+      encoded_id = encode_id!(id)
+      response = @client.get("/calls/#{encoded_id}/summary")
+      CallSummary.new(response)
+    end
+
     private
 
     def encode_id!(id)
       raise ValidationError, "Call ID is required" if id.nil? || id.to_s.empty?
 
       URI.encode_www_form_component(id)
+    end
+
+    def scheduled_at_value!(scheduled_at)
+      raise ValidationError, "scheduled_at is required" if scheduled_at.nil? || scheduled_at.to_s.strip.empty?
+
+      scheduled_at.respond_to?(:iso8601) ? scheduled_at.iso8601 : scheduled_at.to_s
+    end
+
+    def connect_body(connect)
+      raise ValidationError, "connect must be a Hash" unless connect.is_a?(Hash)
+
+      type = (connect[:type] || connect["type"]).to_s
+      raise ValidationError, "connect type must be one of #{CONNECT_TYPES.join(', ')}" unless CONNECT_TYPES.include?(type)
+
+      body = { type: type }
+      if type == "phone"
+        number = connect[:number] || connect["number"]
+        raise ValidationError, "connect number is required for a phone connect" if number.nil? || number.to_s.empty?
+
+        body[:number] = number.to_s
+      end
+      name = connect[:name] || connect["name"]
+      body[:name] = name.to_s unless name.nil?
+      body
     end
 
     def consent_body(consent)

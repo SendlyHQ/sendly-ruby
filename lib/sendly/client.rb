@@ -221,6 +221,16 @@ module Sendly
       @voice ||= VoiceResource.new(self)
     end
 
+    # Access the Embed resource (Sendly components inside your own app)
+    #
+    # @return [Sendly::EmbedResource]
+    #
+    # @example
+    #   session = client.embed.create_session(components: ["inbox"], allowed_origins: ["https://crm.example.com"])
+    def embed
+      @embed ||= EmbedResource.new(self)
+    end
+
     # Make a GET request
     #
     # @param path [String] API path

@@ -470,6 +470,241 @@ RSpec.describe 'Calls' do
     end
   end
 
+  describe 'click_to_call' do
+    let(:join) do
+      { 'token' => 'join-token-placeholder', 'url' => 'wss://voice.example.com',
+        'expiresAt' => '2026-09-12T14:13:11.000Z' }
+    end
+    let(:browser_body) do
+      call_body.merge(
+        'handledBy' => 'dashboard', 'agentId' => nil, 'callerName' => 'Dana',
+        'connect' => { 'type' => 'browser', 'number' => nil, 'answeredAt' => nil }, 'join' => join
+      )
+    end
+
+    it 'POSTs /calls with connect and maps the join token' do
+      keys = []
+      stub = stub_request(:post, "#{base_url}/calls")
+        .with(body: { to: '+15555550123', connect: { type: 'browser', name: 'Dana' },
+                      metadata: { 'leadId' => 'lead_8812' } }.to_json) { |req| keys << req.headers['Idempotency-Key'] }
+        .to_return(json(201, browser_body))
+
+      call = calls.click_to_call(to: '+15555550123', connect: { type: 'browser', name: 'Dana' },
+                                 metadata: { 'leadId' => 'lead_8812' })
+
+      expect(stub).to have_been_requested
+      expect(keys[0]).to match(auto_key_pattern)
+      expect(call).to be_a(Sendly::HumanCall)
+      expect(call.join.token).to eq('join-token-placeholder')
+      expect(call.join.expires_at).to eq('2026-09-12T14:13:11.000Z')
+      expect(call.connect.browser?).to be true
+      expect(call.to_h[:join][:url]).to eq('wss://voice.example.com')
+    end
+
+    it 'rings your phone first, sending only the keys given' do
+      phone_body = browser_body.merge(
+        'connect' => { 'type' => 'phone', 'number' => '+15555550142', 'answeredAt' => nil }, 'join' => nil
+      )
+      stub = stub_request(:post, "#{base_url}/calls")
+        .with(body: { to: '+15555550123', connect: { type: 'phone', number: '+15555550142' },
+                      from: '+15555550188', record: true, maxDurationSecs: 900,
+                      consent: { type: 'prior_express', capturedAt: '2026-11-02T15:04:05Z' } }.to_json,
+              headers: { 'Idempotency-Key' => 'ctc-1' })
+        .to_return(json(201, phone_body))
+
+      call = calls.click_to_call(to: '+15555550123', connect: { type: 'phone', number: '+15555550142' },
+                                 from: '+15555550188', record: true, max_duration_secs: 900,
+                                 consent: consent, idempotency_key: 'ctc-1')
+
+      expect(stub).to have_been_requested
+      expect(call.join).to be_nil
+      expect(call.connect.phone?).to be true
+      expect(call.connect.number).to eq('+15555550142')
+    end
+
+    it 'raises ValidationError locally for a bad connect' do
+      expect { calls.click_to_call(to: '+15555550123', connect: { type: 'sip' }) }
+        .to raise_error(Sendly::ValidationError)
+      expect { calls.click_to_call(to: '+15555550123', connect: { type: 'phone' }) }
+        .to raise_error(Sendly::ValidationError)
+      expect { calls.click_to_call(to: '', connect: { type: 'browser' }) }
+        .to raise_error(Sendly::ValidationError, 'to is required')
+    end
+
+    it 'raises NotFoundError on 404 human_calls_not_enabled' do
+      stub_request(:post, "#{base_url}/calls")
+        .to_return(json(404, 'error' => 'human_calls_not_enabled',
+                             'message' => "Calls you take yourself over the API aren't enabled for this workspace yet."))
+
+      expect { calls.click_to_call(to: '+15555550123', connect: { type: 'browser' }) }
+        .to raise_error(Sendly::NotFoundError)
+    end
+
+    it 'POSTs /calls/:id/token for a new join token' do
+      stub = stub_request(:post, "#{base_url}/calls/#{call_id}/token").to_return(json(200, browser_body))
+
+      call = calls.join_token(call_id)
+
+      expect(stub).to have_been_requested
+      expect(call.join.url).to eq('wss://voice.example.com')
+      expect { calls.join_token('') }.to raise_error(Sendly::ValidationError, 'Call ID is required')
+    end
+
+    it 'lists the new error codes' do
+      expect(Sendly::Call::ERROR_CODES).to include('human_calls_not_enabled', 'call_not_joinable', 'call_ended')
+    end
+  end
+
+  describe 'schedule' do
+    let(:scheduled_body) do
+      call_body.merge(
+        'status' => 'scheduled', 'handledBy' => 'dashboard', 'agentId' => nil,
+        'connect' => { 'type' => 'phone', 'number' => '+15555550142', 'answeredAt' => nil },
+        'scheduledAt' => '2026-12-02T15:00:00.000Z', 'join' => nil
+      )
+    end
+
+    it 'POSTs /calls with scheduledAt and remindBySms and maps the scheduled call' do
+      keys = []
+      stub = stub_request(:post, "#{base_url}/calls")
+        .with(body: { to: '+15555550123', connect: { type: 'phone', number: '+15555550142', name: 'Dana' },
+                      scheduledAt: '2026-12-02T15:00:00Z', remindBySms: true, from: '+15555550188',
+                      metadata: { 'leadId' => 'lead_8812' } }.to_json) { |req| keys << req.headers['Idempotency-Key'] }
+        .to_return(json(201, scheduled_body))
+
+      call = calls.schedule(to: '+15555550123', connect: { type: 'phone', number: '+15555550142', name: 'Dana' },
+                            scheduled_at: '2026-12-02T15:00:00Z', remind_by_sms: true, from: '+15555550188',
+                            metadata: { 'leadId' => 'lead_8812' })
+
+      expect(stub).to have_been_requested
+      expect(keys[0]).to match(auto_key_pattern)
+      expect(call).to be_a(Sendly::HumanCall)
+      expect(call.status).to eq('scheduled')
+      expect(call.scheduled?).to be true
+      expect(call.live?).to be false
+      expect(call.ended?).to be false
+      expect(call.scheduled_at).to eq('2026-12-02T15:00:00.000Z')
+      expect(call.join).to be_nil
+      expect(call.to_h[:scheduled_at]).to eq('2026-12-02T15:00:00.000Z')
+    end
+
+    it 'sends only the keys given, a Time as ISO 8601, and a caller key verbatim' do
+      stub = stub_request(:post, "#{base_url}/calls")
+        .with(body: { to: '+15555550123', connect: { type: 'phone', number: '+15555550142' },
+                      scheduledAt: '2026-12-02T15:00:00Z' }.to_json,
+              headers: { 'Idempotency-Key' => 'sched-1' })
+        .to_return(json(201, scheduled_body))
+
+      calls.schedule(to: '+15555550123', connect: { type: 'phone', number: '+15555550142' },
+                     scheduled_at: Time.utc(2026, 12, 2, 15, 0, 0), idempotency_key: 'sched-1')
+
+      expect(stub).to have_been_requested
+    end
+
+    it 'raises ValidationError locally for a bad request' do
+      expect do
+        calls.schedule(to: '+15555550123', connect: { type: 'browser' }, scheduled_at: '2026-12-02T15:00:00Z')
+      end.to raise_error(Sendly::ValidationError)
+      expect do
+        calls.schedule(to: '+15555550123', connect: { type: 'phone' }, scheduled_at: '2026-12-02T15:00:00Z')
+      end.to raise_error(Sendly::ValidationError)
+      expect do
+        calls.schedule(to: '+15555550123', connect: { type: 'phone', number: '+15555550142' }, scheduled_at: '')
+      end.to raise_error(Sendly::ValidationError, 'scheduled_at is required')
+      expect do
+        calls.schedule(to: '', connect: { type: 'phone', number: '+15555550142' }, scheduled_at: '2026-12-02T15:00:00Z')
+      end.to raise_error(Sendly::ValidationError, 'to is required')
+    end
+
+    it 'raises ValidationError on 422 outside_calling_hours' do
+      stub_request(:post, "#{base_url}/calls")
+        .to_return(json(422, 'error' => 'outside_calling_hours',
+                             'message' => 'That time is outside calling hours for one of the numbers.'))
+
+      expect do
+        calls.schedule(to: '+15555550123', connect: { type: 'phone', number: '+15555550142' },
+                       scheduled_at: '2026-12-02T03:00:00Z')
+      end.to raise_error(Sendly::ValidationError) { |e| expect(e.code).to eq('outside_calling_hours') }
+    end
+
+    it 'POSTs /calls/:id/cancel with an empty body and an auto Idempotency-Key' do
+      keys = []
+      stub = stub_request(:post, "#{base_url}/calls/#{call_id}/cancel")
+        .with(body: '{}') { |req| keys << req.headers['Idempotency-Key'] }
+        .to_return(json(200, scheduled_body.merge('status' => 'cancelled', 'hangupClass' => 'schedule_cancelled',
+                                                  'billing' => 'unbilled')))
+
+      call = calls.cancel(call_id)
+
+      expect(stub).to have_been_requested
+      expect(keys[0]).to match(auto_key_pattern)
+      expect(call).to be_a(Sendly::Call)
+      expect(call.status).to eq('cancelled')
+      expect(call.hangup_class).to eq('schedule_cancelled')
+      expect(call.scheduled_at).to eq('2026-12-02T15:00:00.000Z')
+      expect(call.ended?).to be true
+    end
+
+    it 'sends a caller key verbatim on cancel and raises on 409 call_not_scheduled' do
+      stub = stub_request(:post, "#{base_url}/calls/#{call_id}/cancel")
+        .with(headers: { 'Idempotency-Key' => 'cancel-1' })
+        .to_return(json(409, 'error' => 'call_not_scheduled', 'message' => 'This call has already rung or ended.'))
+
+      expect { calls.cancel(call_id, idempotency_key: 'cancel-1') }
+        .to raise_error(Sendly::APIError) { |e| expect(e.status_code).to eq(409) }
+      expect(stub).to have_been_requested
+      expect { calls.cancel('') }.to raise_error(Sendly::ValidationError, 'Call ID is required')
+    end
+
+    it 'PATCHes /calls/:id with only scheduledAt' do
+      stub = stub_request(:patch, "#{base_url}/calls/#{call_id}")
+        .with(body: { scheduledAt: '2026-12-03T16:30:00Z' }.to_json)
+        .to_return(json(200, scheduled_body.merge('scheduledAt' => '2026-12-03T16:30:00.000Z')))
+
+      call = calls.reschedule(call_id, scheduled_at: '2026-12-03T16:30:00Z')
+
+      expect(stub).to have_been_requested
+      expect(call.status).to eq('scheduled')
+      expect(call.scheduled_at).to eq('2026-12-03T16:30:00.000Z')
+    end
+
+    it 'validates reschedule input and raises on 409 call_not_scheduled' do
+      expect { calls.reschedule('', scheduled_at: '2026-12-03T16:30:00Z') }
+        .to raise_error(Sendly::ValidationError, 'Call ID is required')
+      expect { calls.reschedule(call_id, scheduled_at: ' ') }
+        .to raise_error(Sendly::ValidationError, 'scheduled_at is required')
+
+      stub_request(:patch, "#{base_url}/calls/#{call_id}")
+        .to_return(json(409, 'error' => 'call_not_scheduled', 'message' => 'This call has already rung or ended.'))
+      expect { calls.reschedule(call_id, scheduled_at: '2026-12-03T16:30:00Z') }
+        .to raise_error(Sendly::APIError) { |e| expect(e.status_code).to eq(409) }
+    end
+
+    it 'lists scheduled calls' do
+      stub = stub_request(:get, "#{base_url}/calls")
+        .with(query: { status: 'scheduled' })
+        .to_return(json(200, 'data' => [scheduled_body],
+                             'pagination' => { 'total' => 1, 'limit' => 50, 'offset' => 0, 'hasMore' => false }))
+
+      page = calls.list(status: 'scheduled')
+
+      expect(stub).to have_been_requested
+      expect(page.first.scheduled_at).to eq('2026-12-02T15:00:00.000Z')
+    end
+
+    it 'publishes the new status, hangup classes, error code and webhook events' do
+      expect(Sendly::Call::STATUSES).to include('scheduled')
+      expect(Sendly::Call::HANGUP_CLASSES).to include(
+        'schedule_cancelled', 'outside_calling_hours', 'do_not_call', 'insufficient_credits', 'lines_busy',
+        'daily_call_limit', 'calls_not_enabled', 'account_suspended', 'key_revoked', 'member_removed',
+        'permission_removed'
+      )
+      expect(Sendly::Call::ERROR_CODES).to include('call_not_scheduled')
+      expect(Sendly::Webhooks::EVENT_CALL_SCHEDULED).to eq('call.scheduled')
+      expect(Sendly::Webhooks::EVENT_CALL_SCHEDULE_CANCELLED).to eq('call.schedule_cancelled')
+    end
+  end
+
   describe 'transfer' do
     let(:pending_body) do
       call_body.merge(
@@ -593,6 +828,55 @@ RSpec.describe 'Calls' do
                              'message' => 'No call with that id is in this workspace.'))
 
       expect { calls.recording(call_id) }.to raise_error(Sendly::NotFoundError)
+    end
+  end
+  describe 'summary' do
+    let(:notes) do
+      {
+        'object' => 'call_summary', 'callId' => call_id, 'status' => 'ready',
+        'summary' => 'The caller asked to move their cleaning to Friday.',
+        'callerIntent' => 'Reschedule a cleaning.', 'outcome' => 'Request taken.',
+        'nextSteps' => ['Move the booking', 'Text the caller'], 'sentiment' => 'positive',
+        'followUpAt' => nil, 'failureReason' => nil, 'completedAt' => '2026-12-01T15:04:05.000Z'
+      }
+    end
+
+    it 'reads the notes' do
+      stub_request_with_auth(:get, "/calls/#{call_id}/summary", response_body: notes)
+
+      out = calls.summary(call_id)
+
+      expect(out).to be_ready
+      expect(out.caller_intent).to eq('Reschedule a cleaning.')
+      expect(out.next_steps).to eq(['Move the booking', 'Text the caller'])
+    end
+
+    it 'reads summary and handover on a fetched call' do
+      handover = {
+        'to' => '+15555550142', 'status' => 'connected', 'reason' => 'Asked for a person',
+        'briefing' => 'Wants to reschedule', 'failureReason' => nil, 'acceptedBy' => 'keypad',
+        'startedAt' => '2026-12-01T15:00:00.000Z', 'connectedAt' => '2026-12-01T15:00:20.000Z'
+      }
+      stub_request_with_auth(:get, "/calls/#{call_id}",
+                             response_body: call_body.merge('summary' => notes, 'handover' => handover))
+
+      call = calls.get(call_id)
+
+      expect(call.summary.sentiment).to eq('positive')
+      expect(call.handover).to be_connected
+      expect(call.handover.accepted_by).to eq('keypad')
+    end
+
+    it 'raises NotFoundError when summaries are not enabled' do
+      stub_request(:get, "#{base_url}/calls/#{call_id}/summary")
+        .to_return(json(404, 'error' => 'call_summaries_not_enabled',
+                             'message' => "Call summaries aren't switched on for this workspace yet."))
+
+      expect { calls.summary(call_id) }.to raise_error(Sendly::NotFoundError)
+    end
+
+    it 'publishes the new error codes' do
+      expect(Sendly::Call::ERROR_CODES).to include('call_summaries_not_enabled', 'handover_not_enabled')
     end
   end
 end
