@@ -2134,7 +2134,7 @@ iframe_src = session.urls["conversation"]
 puts session.expires_at, session.test_mode?
 ```
 
-Components are `conversation` (needs `contact_phone`), `inbox`, `verification-status` and `call-button` (shown disabled until calling from an embed is available). `allowed_origins` takes 1 to 5 https origins, scheme and host only. `expires_in_minutes` is 15 by default and 60 at most. `read_only: true` hides the composer. With an enterprise master key, `workspace_id` targets a workspace the enterprise owns. While embedded components are off for your account, the call raises a `Sendly::NotFoundError` with code `embed_not_enabled`.
+Components are `conversation` (needs `contact_phone`), `inbox`, `verification-status` and `call-button` (a phone that calls the contact from the browser; needs the `calls:write` scope and an iframe that allows the microphone). `allowed_origins` takes 1 to 5 https origins, scheme and host only. `expires_in_minutes` is 15 by default and 60 at most. `read_only: true` hides the composer. With an enterprise master key, `workspace_id` targets a workspace the enterprise owns. While embedded components are off for your account, the call raises a `Sendly::NotFoundError` with code `embed_not_enabled`.
 
 ## Error Handling
 
